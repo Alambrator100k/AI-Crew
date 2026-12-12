@@ -110,6 +110,8 @@ def call(
             last = _openai_chat(prov, key, model, prompt, system, image_url, max_tokens, temperature)
         elif prov.kind == "cohere":
             last = _cohere_chat(prov, key, model, prompt, system, max_tokens, temperature)
+        elif prov.kind == "gemini":
+            last = _gemini_chat(prov, key, model, prompt, system, max_tokens, temperature)
         else:
             last = Reply(ok=False, error=f"provider kind {prov.kind} not wired yet")
         last.latency_ms = int((time.time() - started) * 1000)
@@ -185,3 +187,32 @@ def _cohere_chat(prov: Provider, key: str, model: Model, prompt: str, system, ma
 def ping(model: Model) -> Reply:
     """One tiny call: does this employee actually answer right now?"""
     return call(model, "Reply with the single word: ready", max_tokens=8, temperature=0, retries=0)
+
+
+def _gemini_chat(prov: Provider, key: str, model: Model, prompt: str, system, max_tokens, temperature) -> Reply:
+    """Gemini's native endpoint. Authorization keys (AQ.*) go in a header, not the URL."""
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+    }
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    status, data = _post(
+        f"{prov.base_url}/models/{model.id}:generateContent", payload, {"x-goog-api-key": key}
+    )
+    if status != 200 or not isinstance(data, dict):
+        return Reply(ok=False, error=f"HTTP {status}: {str(data)[:300]}")
+    try:
+        candidate = (data.get("candidates") or [{}])[0]
+        parts = (candidate.get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+        usage = data.get("usageMetadata") or {}
+        return Reply(
+            ok=True,
+            text=text.strip(),
+            prompt_tokens=int(usage.get("promptTokenCount") or 0),
+            completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+            raw=data,
+        )
+    except Exception as exc:
+        return Reply(ok=False, error=f"bad response shape: {exc}")
