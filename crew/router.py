@@ -120,12 +120,31 @@ def pick_reviewer(drafter: Model, role: str = "review") -> Model | None:
 
 def parse_verdict(text: str) -> dict:
     match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        return {"verdict": "unparsed", "score": None, "issues": [], "fix": ""}
-    try:
-        data = json.loads(match.group(0))
-    except Exception:
-        return {"verdict": "unparsed", "score": None, "issues": [], "fix": ""}
+    if match:
+        try:
+            data = json.loads(match.group(0))
+            return {
+                "verdict": str(data.get("verdict", "unparsed")).lower(),
+                "score": data.get("score"),
+                "issues": data.get("issues") or [],
+                "fix": data.get("fix") or "",
+            }
+        except Exception:
+            pass
+    # Fallback: a long or truncated reply can still carry the verdict and score.
+    verdict = re.search(r'"verdict"\s*:\s*"([a-z]+)"', text)
+    score = re.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', text)
+    fix = re.search(r'"fix"\s*:\s*"([^"]{1,400})', text)
+    issues = re.findall(r'"issues"\s*:\s*\[(.*?)\]', text, re.S)
+    issue_list = re.findall(r'"([^"]{3,200})"', issues[0]) if issues else []
+    if verdict:
+        return {
+            "verdict": verdict.group(1).lower(),
+            "score": float(score.group(1)) if score else None,
+            "issues": issue_list,
+            "fix": fix.group(1) if fix else "",
+        }
+    return {"verdict": "unparsed", "score": None, "issues": [], "fix": ""}
     return {
         "verdict": str(data.get("verdict", "unparsed")).lower(),
         "score": data.get("score"),
@@ -140,33 +159,40 @@ def review(run_id: int, ledger: Ledger | None = None) -> dict:
     if run is None:
         raise SystemExit(f"no run {run_id}")
     drafter = model_by_id(run["model"])
-    reviewer = pick_reviewer(drafter) if drafter else None
-    if reviewer is None:
+    candidates = []
+    if drafter is not None:
+        candidates = [m for m in available_models(role="review") if m.provider != drafter.provider]
+        candidates += [m for m in available_models(role="review") if m.provider == drafter.provider]
+    else:
+        candidates = available_models(role="review")
+    if not candidates:
         raise RuntimeError("no reviewer available: no second provider key is set")
     prompt = (
         f"TASK:\n{run['task']}\n\nDRAFT FROM {run['provider']}/{run['model']}:\n{run['output']}\n\n"
         "Judge the draft against the task."
     )
-    reply = client.call(reviewer, prompt, system=REVIEW_SYSTEM, max_tokens=900, temperature=0)
-    if not reply.ok:
-        raise RuntimeError(f"reviewer failed: {reply.error}")
-    verdict = parse_verdict(reply.text)
-    if verdict["verdict"] == "unparsed":
-        # One stricter retry: some free models like to answer in prose.
-        stricter = prompt + "\n\nAnswer with the JSON object only. No other text."
-        retry = client.call(reviewer, stricter, system=REVIEW_SYSTEM, max_tokens=900, temperature=0)
-        if retry.ok:
-            verdict = parse_verdict(retry.text)
-            if verdict["verdict"] == "unparsed" and retry.text.strip():
-                verdict["raw"] = retry.text.strip()[:400]
-    ledger.record_review(
-        run_id=run_id, provider=reviewer.provider, model=reviewer.id,
-        verdict=verdict["verdict"], score=verdict["score"],
-        notes=json.dumps({"issues": verdict["issues"], "fix": verdict["fix"]}, ensure_ascii=False),
-    )
-    verdict["reviewer"] = f"{reviewer.provider}/{reviewer.id}"
-    verdict["run_id"] = run_id
-    return verdict
+    last_error = ""
+    for reviewer in candidates[:3]:
+        for attempt in range(2):
+            ask = prompt if attempt == 0 else prompt + "\n\nAnswer with the JSON object only. No other text."
+            reply = client.call(reviewer, ask, system=REVIEW_SYSTEM, max_tokens=3000, temperature=0)
+            if not reply.ok:
+                last_error = f"{reviewer.provider}/{reviewer.id}: {reply.error}"
+                break
+            verdict = parse_verdict(reply.text)
+            if verdict["verdict"] != "unparsed":
+                ledger.record_review(
+                    run_id=run_id, provider=reviewer.provider, model=reviewer.id,
+                    verdict=verdict["verdict"], score=verdict["score"],
+                    notes=json.dumps({"issues": verdict["issues"], "fix": verdict["fix"]}, ensure_ascii=False),
+                )
+                verdict["reviewer"] = f"{reviewer.provider}/{reviewer.id}"
+                verdict["run_id"] = run_id
+                return verdict
+            last_error = f"{reviewer.provider}/{reviewer.id}: reply had no verdict ({len(reply.text)} chars)"
+    ledger.record_review(run_id=run_id, provider=candidates[0].provider, model=candidates[0].id,
+                         verdict="unparsed", score=None, notes=json.dumps({"issues": [], "fix": "", "error": last_error}))
+    return {"verdict": "unparsed", "score": None, "issues": [], "fix": "", "reviewer": "none", "run_id": run_id, "error": last_error}
 
 
 def work(role: str, task: str, ledger: Ledger | None = None, rounds: int = 2,
